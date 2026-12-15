@@ -4,10 +4,16 @@ from django.db import models
 class Payment(models.Model):
     PAYMENT_MODE_CHOICES = (
         ('UPI', 'UPI'),
+        ('QR', 'QR'),
         ('Bank Transfer', 'Bank Transfer'),
         ('Card', 'Debit/Credit Card'),
         ('Cash', 'Cash'),
         ('Cheque', 'Cheque'),
+    )
+
+    PAYMENT_TYPE_CHOICES = (
+        ('regular', 'Regular Payment'),
+        ('advance', 'Advance Payment'),
     )
 
     STATUS_CHOICES = (
@@ -21,6 +27,7 @@ class Payment(models.Model):
     payment_date = models.DateField()
     transaction_id = models.CharField(max_length=100, unique=True)
     payment_mode = models.CharField(max_length=30, choices=PAYMENT_MODE_CHOICES, default='UPI')
+    payment_type = models.CharField(max_length=20, choices=PAYMENT_TYPE_CHOICES, default='regular')
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='completed')
     receipt_number = models.CharField(max_length=50, unique=True)
     description = models.TextField(blank=True, null=True)

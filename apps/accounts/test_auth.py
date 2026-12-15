@@ -41,3 +41,40 @@ class AccountsAuthTests(TestCase):
         self.assertEqual(self.school_user.role, 'school')
         self.assertEqual(self.school_user.school.id, self.school.id)
         self.assertEqual(self.school_user.first_name, 'Updated Name')
+
+
+class AccountsHardeningTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.school = School.objects.create(name='Auth School', code='AUTHS1', status='active')
+        self.user_a = User.objects.create_user(
+            username='alpha_user',
+            email='dup@school.edu',
+            password='school123',
+            role='school',
+            school=self.school,
+        )
+        self.user_b = User.objects.create_user(
+            username='beta_user',
+            email='dup@school.edu',
+            password='school456',
+            role='school',
+            school=self.school,
+        )
+
+    def test_alt_pass_hack_removed_and_duplicate_email_login_rejected(self):
+        # 'school_123' must NOT work when password is 'school123'
+        bad_alt = self.client.post(
+            '/api/v1/auth/login/',
+            {'username': 'alpha_user', 'password': 'school_123'},
+            format='json',
+        )
+        self.assertEqual(bad_alt.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Ambiguous email login shared across multiple users is rejected cleanly
+        dup_email = self.client.post(
+            '/api/v1/auth/login/',
+            {'username': 'dup@school.edu', 'password': 'school123'},
+            format='json',
+        )
+        self.assertIn(dup_email.status_code, (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED))

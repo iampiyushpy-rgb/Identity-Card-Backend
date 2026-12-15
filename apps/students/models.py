@@ -1,6 +1,7 @@
 from django.db import models
 from core.utils import student_photo_upload_path
 
+
 class Student(models.Model):
     GENDER_CHOICES = (
         ('Male', 'Male'),
@@ -13,6 +14,7 @@ class Student(models.Model):
         ('approved', 'Approved'),
         ('printed', 'Printed'),
         ('delivered', 'Delivered'),
+        ('completed', 'Completed'),
     )
 
     school = models.ForeignKey('schools.School', on_delete=models.CASCADE, related_name='students')
@@ -51,11 +53,12 @@ class Student(models.Model):
     def full_name(self):
         return f"{self.first_name} {self.last_name or ''}".strip()
 
+
 class StudentSessionHistory(models.Model):
     student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name='session_history')
     session = models.ForeignKey('academics.AcademicSession', on_delete=models.CASCADE)
     class_level = models.ForeignKey('academics.ClassLevel', on_delete=models.CASCADE)
-    section = models.ForeignKey('academics.Section', on_delete=models.CASCADE)
+    section = models.ForeignKey('academics.Section', on_delete=models.CASCADE, null=True, blank=True)
     roll_number = models.CharField(max_length=20, blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
 

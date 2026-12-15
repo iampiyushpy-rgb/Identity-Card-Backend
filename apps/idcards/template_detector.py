@@ -1,12 +1,16 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from io import BytesIO
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, UnidentifiedImageError
+
+ET.register_namespace('', 'http://www.w3.org/2000/svg')
+ET.register_namespace('xlink', 'http://www.w3.org/1999/xlink')
 
 FIELD_SPECS = [
     ('photo_number', 'Photo No', ['photo number', 'photo no', 'pic no', 'photo id']),
@@ -24,11 +28,25 @@ FIELD_SPECS = [
     ('full_name', 'Student Name', ['student name', 'full name', 'candidate name', 'pupil name', 'name']),
 ]
 
+TEACHER_FIELD_SPECS = [
+    ('employee_id', 'Employee ID', ['employee id', 'emp id', 'emp. id', 'emp no', 'teacher id', 'staff id', 'faculty id', 'id no']),
+    ('designation', 'Designation', ['designation', 'desig', 'post', 'department', 'dept', 'role']),
+    ('qualification', 'Qualification', ['qualification', 'qual', 'degree', 'education']),
+    ('joining_date', 'Joining Date', ['joining date', 'date of joining', 'doj', 'd.o.j', 'joined']),
+    ('email', 'Email', ['email id', 'e-mail', 'email']),
+    ('father_name', 'Father Name', ["father's name", 'father name', 'f name', 'f.name', 'guardian name', 'guardian']),
+    ('dob', 'Date of Birth', ['date of birth', 'birth date', 'd.o.b', 'dob']),
+    ('blood_group', 'Blood Group', ['blood group', 'b.group', 'b group', 'blood', 'b.g']),
+    ('emergency_contact', 'Phone / Mobile', ['mobile number', 'mobile no', 'mob number', 'mob no', 'phone number', 'phone no', 'contact no', 'emergency contact', 'mobile', 'phone', 'mob', 'contact', 'tel']),
+    ('address', 'Address', ['residential address', 'permanent address', 'address', 'addr']),
+    ('full_name', 'Teacher Name', ['teacher name', 'faculty name', 'staff name', 'employee name', 'full name', 'name']),
+]
+
 TOKEN_MAP = {
     'name': ('full_name', 'Student Name'),
     'full_name': ('full_name', 'Student Name'),
     'student_name': ('full_name', 'Student Name'),
-    'first_name': ('first_name', 'First Name'),
+    'first_name': ('full_name', 'Student Name'),
     'class': ('class_section', 'Class'),
     'class_name': ('class_name', 'Class'),
     'class_section': ('class_section', 'Class'),
@@ -61,6 +79,19 @@ TOKEN_MAP = {
     'photo_number': ('photo_number', 'Photo No'),
     'school_name': ('school_name', 'School Name'),
     'principal_name': ('principal_name', 'Principal Name'),
+    'employee_id': ('employee_id', 'Employee ID'),
+    'emp_id': ('employee_id', 'Employee ID'),
+    'teacher_id': ('employee_id', 'Employee ID'),
+    'teacher_name': ('full_name', 'Teacher Name'),
+    'staff_name': ('full_name', 'Teacher Name'),
+    'designation': ('designation', 'Designation'),
+    'qualification': ('qualification', 'Qualification'),
+    'joining_date': ('joining_date', 'Joining Date'),
+    'email': ('email', 'Email'),
+}
+
+_DISALLOWED_SVG_TAGS = {
+    'script', 'foreignobject', 'iframe', 'object', 'embed', 'applet', 'meta', 'link', 'base'
 }
 
 _WIN_OCR_SCRIPT = r"""
@@ -106,6 +137,76 @@ $lines | ConvertTo-Json -Depth 4 -Compress
 """
 
 
+def _local_tag_name(tag):
+    return str(tag or '').split('}')[-1].lower()
+
+
+def _is_unsafe_uri(value):
+    cleaned = re.sub(r'[\s\x00-\x1f]+', '', str(value or '')).lower()
+    if cleaned.startswith(('javascript:', 'vbscript:')):
+        return True
+    if cleaned.startswith('data:') and not cleaned.startswith(('data:image/png', 'data:image/jpeg', 'data:image/jpg', 'data:image/webp', 'data:image/gif')):
+        return True
+    return False
+
+
+def sanitize_svg_content(svg_text):
+    """Strip executable tags, event handlers, unsafe links, and DTD declarations from SVG XML."""
+    raw = (svg_text or '').strip()
+    if not raw:
+        return ''
+    if re.search(r'<!(?:DOCTYPE|ENTITY)\b', raw, flags=re.IGNORECASE):
+        raw = re.sub(r'<!(?:DOCTYPE|ENTITY)[^>]*>', '', raw, flags=re.IGNORECASE)
+
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return ''
+
+    if _local_tag_name(root.tag) != 'svg':
+        return ''
+
+    def clean_element(parent):
+        to_remove = []
+        for child in list(parent):
+            tag_name = _local_tag_name(child.tag)
+            if tag_name in _DISALLOWED_SVG_TAGS:
+                to_remove.append(child)
+                continue
+            if tag_name in ('animate', 'set', 'animatetransform', 'animatemotion'):
+                target_attr = (child.attrib.get('attributeName') or '').strip().lower()
+                if target_attr in ('href', 'xlink:href', 'src') or target_attr.startswith('on'):
+                    to_remove.append(child)
+                    continue
+            if tag_name == 'style' and child.text:
+                css_lower = child.text.lower()
+                if '@import' in css_lower or 'javascript:' in css_lower or 'expression(' in css_lower:
+                    to_remove.append(child)
+                    continue
+
+            for attr_name in list(child.attrib.keys()):
+                local_attr = _local_tag_name(attr_name)
+                attr_val = child.attrib.get(attr_name, '')
+                if local_attr.startswith('on'):
+                    del child.attrib[attr_name]
+                elif local_attr in ('href', 'src', 'action', 'formaction') and _is_unsafe_uri(attr_val):
+                    del child.attrib[attr_name]
+                elif local_attr == 'style' and ('javascript:' in attr_val.lower() or 'expression(' in attr_val.lower() or '@import' in attr_val.lower()):
+                    del child.attrib[attr_name]
+
+            clean_element(child)
+
+        for rem in to_remove:
+            parent.remove(rem)
+
+    for root_attr in list(root.attrib.keys()):
+        if _local_tag_name(root_attr).startswith('on'):
+            del root.attrib[root_attr]
+
+    clean_element(root)
+    return ET.tostring(root, encoding='unicode')
+
+
 def _normalize_label(text):
     """Normalize punctuation and spacing so OCR quirks like F.Name / D.O.B match reliably."""
     cleaned = re.sub(r'[._\-:=]+', ' ', (text or '').lower())
@@ -123,7 +224,6 @@ def _sample_text_color(pil_img, x_px, y_px, w_px, h_px):
         pixels = list(crop.getdata())
         if not pixels:
             return '#111827'
-        # Measure corner brightness to avoid returning pure white/light background colors
         darkest = min(pixels, key=lambda rgb: 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2])
         luminance = 0.299 * darkest[0] + 0.587 * darkest[1] + 0.114 * darkest[2]
         if luminance > 180:
@@ -192,12 +292,83 @@ def _run_windows_ocr(pil_img):
                 pass
 
 
-def _match_field_alias(phrase):
-    """Match a short word span against FIELD_SPECS longest-first."""
+def _run_tesseract_ocr(pil_img):
+    """Cross-platform Tesseract CLI OCR fallback for Linux/macOS environments."""
+    tesseract_bin = shutil.which('tesseract')
+    if not tesseract_bin:
+        return []
+
+    scale = 2.0 if pil_img.width < 900 else 1.0
+    ocr_img = pil_img.convert('RGB')
+    if scale > 1.0:
+        ocr_img = ocr_img.resize(
+            (int(ocr_img.width * scale), int(ocr_img.height * scale)),
+            Image.Resampling.LANCZOS,
+        )
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+            tmp_path = tmp.name
+        ocr_img.save(tmp_path, format='PNG')
+
+        proc = subprocess.run(
+            [tesseract_bin, tmp_path, 'stdout', '--psm', '6', 'tsv'],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return []
+
+        lines_map = {}
+        rows = proc.stdout.splitlines()
+        for row in rows[1:]:
+            cols = row.split('\t')
+            if len(cols) < 12:
+                continue
+            text = cols[11].strip()
+            if not text:
+                continue
+            try:
+                line_key = (int(cols[2]), int(cols[3]), int(cols[4]))
+                x = float(cols[6]) / scale
+                y = float(cols[7]) / scale
+                w = float(cols[8]) / scale
+                h = float(cols[9]) / scale
+            except ValueError:
+                continue
+            lines_map.setdefault(line_key, []).append({'text': text, 'x': x, 'y': y, 'w': w, 'h': h})
+
+        return [
+            {'text': ' '.join(w['text'] for w in words), 'words': words}
+            for words in lines_map.values() if words
+        ]
+    except Exception:
+        return []
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _run_ocr(pil_img):
+    if sys.platform == 'win32':
+        lines = _run_windows_ocr(pil_img)
+        if lines:
+            return lines
+    return _run_tesseract_ocr(pil_img)
+
+
+def _match_field_alias(phrase, target_type='student'):
+    """Match a short word span against FIELD_SPECS or TEACHER_FIELD_SPECS longest-first."""
     norm = _normalize_label(phrase)
     if not norm:
         return None
-    for field_key, display_label, aliases in FIELD_SPECS:
+    specs = TEACHER_FIELD_SPECS if target_type == 'teacher' else FIELD_SPECS
+    for field_key, display_label, aliases in specs:
         for alias in aliases:
             alias_norm = _normalize_label(alias)
             if norm == alias_norm or norm.startswith(f'{alias_norm} '):
@@ -205,7 +376,7 @@ def _match_field_alias(phrase):
     return None
 
 
-def _extract_fields_from_ocr_lines(ocr_lines, pil_img):
+def _extract_fields_from_ocr_lines(ocr_lines, pil_img, target_type='student'):
     """Inspect OCR word bounding boxes along each line to place values beside labels."""
     w_total = float(pil_img.width)
     h_total = float(pil_img.height)
@@ -221,7 +392,6 @@ def _extract_fields_from_ocr_lines(ocr_lines, pil_img):
             matched = None
             matched_end = idx
 
-            # Try 3-word, 2-word, and 1-word label spans (also skip school title lines)
             for span in (3, 2, 1):
                 if idx + span > len(words):
                     continue
@@ -229,7 +399,7 @@ def _extract_fields_from_ocr_lines(ocr_lines, pil_img):
                 candidate_lower = candidate.lower()
                 if 'school' in candidate_lower or 'high' in candidate_lower or 'academy' in candidate_lower:
                     continue
-                hit = _match_field_alias(candidate)
+                hit = _match_field_alias(candidate, target_type=target_type)
                 if hit:
                     matched = hit
                     matched_end = idx + span - 1
@@ -245,17 +415,14 @@ def _extract_fields_from_ocr_lines(ocr_lines, pil_img):
             top_y = min(words[j]['y'] for j in range(idx, matched_end + 1))
             box_h = max(words[j]['h'] for j in range(idx, matched_end + 1))
 
-            # Consume immediate trailing separator token ("-", ":", "=", "–") on the same line
             next_idx = matched_end + 1
             if next_idx < len(words) and re.fullmatch(r'[\-–—:=.]+', words[next_idx]['text'].strip()):
                 end_x = max(end_x, words[next_idx]['x'] + words[next_idx]['w'])
                 next_idx += 1
 
-            # Avoid capturing same field twice unless missing
             if field_key not in seen_keys:
                 seen_keys.add(field_key)
                 ink = _sample_text_color(pil_img, start_x, top_y, end_x - start_x, box_h)
-                # Switch white-banner headers onto dark slate for dark text contrast inside light card bodies
                 if ink == '#ffffff' and top_y > h_total * 0.3:
                     ink = '#111827'
                 line_matches.append({
@@ -270,7 +437,6 @@ def _extract_fields_from_ocr_lines(ocr_lines, pil_img):
 
             idx = max(next_idx, idx + 1)
 
-        # Compute clean max width before next column label on the same row
         for pos_idx, match in enumerate(line_matches):
             next_col_x = line_matches[pos_idx + 1]['label_start_x'] - w_total * 0.02 if pos_idx + 1 < len(line_matches) else w_total * 0.94
             x_pct = round(min(84.0, (match['value_x'] / w_total) * 100.0), 2)
@@ -304,7 +470,6 @@ def _detect_photo_box_pillow(pil_img, ocr_lines):
         edges = gray.filter(ImageFilter.FIND_EDGES)
         px = edges.load()
 
-        # Look for contiguous horizontal top/bottom edges and vertical left/right edges
         y_min = int(target_h * 0.14)
         y_max = int(target_h * 0.68)
         x_min = int(target_w * 0.10)
@@ -343,7 +508,6 @@ def _detect_photo_box_pillow(pil_img, ocr_lines):
                     if aspect < 0.62 or aspect > 1.25:
                         continue
 
-                    # Confirm bottom edge overlaps horizontally
                     matched_bottom = any(
                         abs(bx0 - x0) <= 6 and abs(bx1 - x1) <= 6
                         for bx0, bx1 in h_lines[bot_y]
@@ -351,7 +515,6 @@ def _detect_photo_box_pillow(pil_img, ocr_lines):
                     if not matched_bottom:
                         continue
 
-                    # Verify left & right vertical edge continuity around x0 and x1
                     left_hits = sum(
                         1 for yy in range(top_y, bot_y + 1)
                         if any(px[max(0, min(target_w - 1, x0 + dx)), yy] > 30 for dx in (-2, -1, 0, 1, 2))
@@ -364,7 +527,6 @@ def _detect_photo_box_pillow(pil_img, ocr_lines):
                     if vert_ratio < 0.62:
                         continue
 
-                    # Skip boxes sitting over heavy OCR title text
                     img_x0, img_y0 = x0 / scale, top_y / scale
                     img_x1, img_y1 = x1 / scale, bot_y / scale
                     word_hits = sum(
@@ -393,16 +555,21 @@ def _detect_photo_box_pillow(pil_img, ocr_lines):
         return None
 
 
-def detect_raster_template_fields(file_obj):
-    """Detect aspect ratio, student fields, and photo placeholder box from a raster ID template."""
+def detect_raster_template_fields(file_obj, target_type='student'):
+    """Detect aspect ratio, student/teacher fields, and photo placeholder box from a raster ID template."""
     data = file_obj.read()
-    pil_img = Image.open(BytesIO(data))
+    try:
+        pil_img = Image.open(BytesIO(data))
+        pil_img.load()
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError(f"Unsupported or corrupted image file: {exc}") from exc
+
     width, height = pil_img.size
     aspect_ratio = round(width / float(height), 4) if height else 0.65
     layout = 'vertical' if height > width else 'horizontal'
 
-    ocr_lines = _run_windows_ocr(pil_img)
-    fields = _extract_fields_from_ocr_lines(ocr_lines, pil_img)
+    ocr_lines = _run_ocr(pil_img)
+    fields = _extract_fields_from_ocr_lines(ocr_lines, pil_img, target_type=target_type)
     photo_box = _detect_photo_box_pillow(pil_img, ocr_lines)
 
     return {
@@ -425,18 +592,20 @@ def _parse_svg_length(raw, fallback):
 
 
 def detect_svg_template_fields(svg_text):
-    """Fallback backend parser for SVG viewBox & token placeholders."""
-    try:
-        root = ET.fromstring(svg_text)
-    except ET.ParseError:
+    """Fallback backend parser & sanitizer for SVG viewBox & token placeholders."""
+    clean_svg = sanitize_svg_content(svg_text)
+    if not clean_svg:
         return {
             'fileType': 'svg',
             'aspectRatio': 0.65,
             'layout': 'vertical',
+            'tokenCount': 0,
             'photoBox': None,
             'fields': [],
+            'svgContent': '',
         }
 
+    root = ET.fromstring(clean_svg)
     view_box = root.attrib.get('viewBox') or root.attrib.get('viewbox')
     if view_box:
         nums = [float(val) for val in re.split(r'[\s,]+', view_box.strip()) if val]
@@ -448,13 +617,23 @@ def detect_svg_template_fields(svg_text):
     aspect_ratio = round(vb_w / float(vb_h), 4) if vb_h else 0.65
     layout = 'vertical' if vb_h > vb_w else 'horizontal'
 
+    token_keys = set()
+    for elem in root.iter():
+        if _local_tag_name(elem.tag) in ('text', 'tspan'):
+            txt = ''.join(elem.itertext())
+            for match in re.finditer(r'\{\{\s*([a-zA-Z0-9_]+)\s*\}\}|\{\s*([a-zA-Z0-9_]+)\s*\}', txt):
+                key = (match.group(1) or match.group(2) or '').lower()
+                if key in TOKEN_MAP:
+                    token_keys.add(TOKEN_MAP[key][0])
+
     return {
         'fileType': 'svg',
         'width': vb_w,
         'height': vb_h,
         'aspectRatio': aspect_ratio,
         'layout': layout,
+        'tokenCount': len(token_keys),
         'photoBox': None,
         'fields': [],
+        'svgContent': clean_svg,
     }
-

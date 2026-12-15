@@ -36,7 +36,6 @@ class TeacherCredentialsTests(TestCase):
             password="oldpassword123",
             role="teacher",
             school=self.school,
-            raw_password="oldpassword123",
         )
         self.teacher = Teacher.objects.create(
             user=self.teacher_user,
@@ -70,10 +69,8 @@ class TeacherCredentialsTests(TestCase):
 
         self.teacher_user.refresh_from_db()
         self.assertEqual(self.teacher_user.username, "alan_custom")
-        self.assertEqual(self.teacher_user.raw_password, "newsecret123")
         self.assertTrue(self.teacher_user.check_password("newsecret123"))
 
-        # Verify teacher can log in with the newly set username and password
         self.client.force_authenticate(user=None)
         login_res = self.client.post(
             "/api/v1/auth/login/",
@@ -143,3 +140,102 @@ class TeacherCredentialsTests(TestCase):
             format="json",
         )
         self.assertEqual(teacher_res.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_deleting_teacher_also_removes_user_and_deactivating_blocks_login(self):
+        self.client.force_authenticate(user=self.school_admin)
+        patch_res = self.client.patch(
+            f"/api/v1/teachers/{self.teacher.id}/",
+            {"is_active": False},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+
+        self.client.force_authenticate(user=None)
+        login_res = self.client.post(
+            "/api/v1/auth/login/",
+            {"username": "gwh_alan", "password": "oldpassword123"},
+            format="json",
+        )
+        self.assertEqual(login_res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self.client.force_authenticate(user=self.school_admin)
+        del_res = self.client.delete(f"/api/v1/teachers/{self.second_teacher.id}/")
+        self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(User.objects.filter(id=self.second_teacher_user.id).exists())
+
+    def test_super_admin_bulk_import_photos_and_card_status(self):
+        from io import BytesIO
+        from PIL import Image
+        import tempfile
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+
+        super_admin = User.objects.create_user(
+            username="super_teachers_test",
+            password="password123",
+            role="admin",
+        )
+        self.client.force_authenticate(user=super_admin)
+
+        # List teachers scoped to school
+        list_res = self.client.get(f"/api/v1/teachers/?school_id={self.school.id}&no_page=true")
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(list_res.data), 2)
+
+        # Bulk import
+        imp_res = self.client.post(
+            "/api/v1/teachers/bulk_import/",
+            {
+                "school_id": self.school.id,
+                "teachers": [
+                    {
+                        "first_name": "Meera",
+                        "last_name": "Sharma",
+                        "employee_id": "TCH-101",
+                        "designation": "Senior PGT",
+                        "blood_group": "A+",
+                        "phone": "9876543210",
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(imp_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(imp_res.data["created_count"], 1)
+
+        meera = Teacher.objects.get(school=self.school, employee_id="TCH-101")
+
+        # Bulk status update
+        status_res = self.client.post(
+            "/api/v1/teachers/bulk_status_update/",
+            {"teacher_ids": [meera.id], "status": "printed"},
+            format="json",
+        )
+        self.assertEqual(status_res.status_code, status.HTTP_200_OK)
+        meera.refresh_from_db()
+        self.assertEqual(meera.id_card_status, "printed")
+
+        # Bulk photo import matched by employee_id filename
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                buf = BytesIO()
+                Image.new("RGB", (32, 32), color="indigo").save(buf, format="PNG")
+                photo_file = SimpleUploadedFile("TCH-101.png", buf.getvalue(), content_type="image/png")
+                photo_res = self.client.post(
+                    "/api/v1/teachers/bulk_photo_import/",
+                    {"school_id": self.school.id, "photos": [photo_file]},
+                    format="multipart",
+                )
+                self.assertEqual(photo_res.status_code, status.HTTP_200_OK)
+                self.assertEqual(photo_res.data["matched_count"], 1)
+                meera.refresh_from_db()
+                self.assertTrue(bool(meera.photo.name))
+
+                # Clear photo via PATCH
+                clr_res = self.client.patch(
+                    f"/api/v1/teachers/{meera.id}/",
+                    {"clear_photo": "true"},
+                    format="multipart",
+                )
+                self.assertEqual(clr_res.status_code, status.HTTP_200_OK)
+                self.assertIsNone(clr_res.data.get("photo"))

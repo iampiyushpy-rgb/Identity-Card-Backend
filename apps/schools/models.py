@@ -1,6 +1,7 @@
 from django.db import models
 from core.utils import school_logo_upload_path
 
+
 class School(models.Model):
     STATUS_CHOICES = (
         ('active', 'Active'),
@@ -22,14 +23,29 @@ class School(models.Model):
     logo = models.ImageField(upload_to=school_logo_upload_path, blank=True, null=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='active')
     subscription_plan = models.CharField(max_length=50, blank=True, null=True, default='')
-    card_price = models.DecimalField(max_digits=8, decimal_places=2, default=50.00)
+    card_price = models.DecimalField(max_digits=8, decimal_places=2, default=0.00)
+    teacher_card_price = models.DecimalField(max_digits=8, decimal_places=2, default=0.00)
+    admin_password_encrypted = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        ordering = ['-created_at']
+
     def save(self, *args, **kwargs):
         if not self.code:
-            import uuid
-            self.code = f"SCH{uuid.uuid4().hex[:6].upper()}"
+            existing_codes = set(
+                School.objects.exclude(pk=self.pk).values_list('code', flat=True)
+            )
+            max_num = 0
+            for c in existing_codes:
+                c_str = str(c or '').strip()
+                if c_str.isdigit():
+                    max_num = max(max_num, int(c_str))
+            next_num = max_num + 1
+            while str(next_num) in existing_codes:
+                next_num += 1
+            self.code = str(next_num)
         super().save(*args, **kwargs)
 
     def __str__(self):

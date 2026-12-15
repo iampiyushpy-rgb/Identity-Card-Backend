@@ -1,18 +1,21 @@
-from rest_framework import viewsets, permissions, status
+from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from django.db.models import Sum
 from .models import Payment
 from .serializers import PaymentSerializer
-from core.permissions import IsSuperAdmin
+from core.permissions import IsSuperAdmin, IsSchoolAdmin
+from core.utils import OptionalResultsSetPagination
+
 
 class PaymentViewSet(viewsets.ModelViewSet):
     serializer_class = PaymentSerializer
+    pagination_class = OptionalResultsSetPagination
 
     def get_permissions(self):
         if self.action in ['create', 'update', 'partial_update', 'destroy']:
             return [IsSuperAdmin()]
-        return [permissions.IsAuthenticated()]
+        return [IsSchoolAdmin()]
 
     def get_queryset(self):
         user = self.request.user
@@ -29,10 +32,15 @@ class PaymentViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def summary(self, request):
         qs = self.get_queryset()
-        total_completed = qs.filter(status='completed').aggregate(total=Sum('amount'))['total'] or 0
+        completed_qs = qs.filter(status='completed')
+        total_completed = completed_qs.aggregate(total=Sum('amount'))['total'] or 0
+        total_advance = completed_qs.filter(payment_type='advance').aggregate(total=Sum('amount'))['total'] or 0
+        total_regular = completed_qs.filter(payment_type='regular').aggregate(total=Sum('amount'))['total'] or 0
         total_pending = qs.filter(status='pending').aggregate(total=Sum('amount'))['total'] or 0
         return Response({
             "total_completed": float(total_completed),
+            "total_advance": float(total_advance),
+            "total_regular": float(total_regular),
             "total_pending": float(total_pending),
             "total_transactions": qs.count()
         })

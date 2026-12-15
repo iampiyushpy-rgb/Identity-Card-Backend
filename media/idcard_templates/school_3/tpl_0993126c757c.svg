@@ -1,0 +1,1 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300" onload="alert(1)"><script>alert("xss")</script><foreignObject><body><iframe src="https://evil.test"/></body></foreignObject><a href="javascript:alert(1)"><text x="10" y="30">{{full_name}}</text></a></svg>

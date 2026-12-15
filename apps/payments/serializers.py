@@ -10,7 +10,12 @@ class PaymentSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'school', 'school_name', 'school_code',
             'amount', 'payment_date', 'transaction_id',
-            'payment_mode', 'status', 'receipt_number',
+            'payment_mode', 'payment_type', 'status', 'receipt_number',
             'description', 'created_at'
         ]
         read_only_fields = ['id', 'receipt_number', 'transaction_id', 'created_at']
+
+    def validate_amount(self, value):
+        if value is None or value <= 0:
+            raise serializers.ValidationError("Payment amount must be greater than zero.")
+        return value

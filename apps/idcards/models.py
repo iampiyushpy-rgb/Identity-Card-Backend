@@ -6,9 +6,14 @@ class IDCardTemplate(models.Model):
         ('vertical', 'Vertical (Portrait)'),
         ('horizontal', 'Horizontal (Landscape)'),
     )
+    TARGET_CHOICES = (
+        ('student', 'Student'),
+        ('teacher', 'Teacher'),
+    )
 
     school = models.ForeignKey('schools.School', on_delete=models.CASCADE, null=True, blank=True, related_name='idcard_templates')
     name = models.CharField(max_length=100)
+    target_type = models.CharField(max_length=20, choices=TARGET_CHOICES, default='student')
     layout = models.CharField(max_length=20, choices=LAYOUT_CHOICES, default='vertical')
     primary_color = models.CharField(max_length=30, default='#1e3a8a')
     secondary_color = models.CharField(max_length=30, default='#f59e0b')
@@ -23,6 +28,7 @@ class IDCardTemplate(models.Model):
     show_barcode = models.BooleanField(default=True)
     show_address = models.BooleanField(default=True)
     is_default = models.BooleanField(default=False)
+    is_sample = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

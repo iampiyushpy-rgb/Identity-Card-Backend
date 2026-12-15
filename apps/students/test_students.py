@@ -109,20 +109,33 @@ class StudentMultiTenancyTests(TestCase):
         self.assertNotIn(student_other.id, ids)
 
     def test_enroll_requires_only_name_and_class(self):
+        admin_user = User.objects.create_superuser(
+            username="super_enroll", email="su@alpha.com", password="password123", role="admin"
+        )
+        # School admin cannot add students directly
         self.client.force_authenticate(user=self.user_a)
+        school_denied = self.client.post('/api/v1/students/', {
+            'school': self.school_a.id,
+            'first_name': 'BlockedSchoolStudent',
+            'current_class': self.class_a.id,
+        }, format='json')
+        self.assertEqual(school_denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=admin_user)
 
         # Missing class fails
-        missing_class = self.client.post('/api/v1/students/', {'first_name': 'OnlyName'}, format='json')
+        missing_class = self.client.post('/api/v1/students/', {'school': self.school_a.id, 'first_name': 'OnlyName'}, format='json')
         self.assertEqual(missing_class.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn('current_class', missing_class.data)
 
         # Missing first_name fails
-        missing_name = self.client.post('/api/v1/students/', {'current_class': self.class_a.id}, format='json')
+        missing_name = self.client.post('/api/v1/students/', {'school': self.school_a.id, 'current_class': self.class_a.id}, format='json')
         self.assertEqual(missing_name.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn('first_name', missing_name.data)
 
         # Only first_name and current_class succeeds and auto-generates admission_number
         res = self.client.post('/api/v1/students/', {
+            'school': self.school_a.id,
             'first_name': 'Minimal',
             'current_class': self.class_a.id,
             'photo_number': 'PH-404',
@@ -218,10 +231,23 @@ class StudentMultiTenancyTests(TestCase):
             self.student_a.photo.delete(save=False)
 
     def test_bulk_import_saves_photo_number_column(self):
+        # School admin cannot call bulk_import
         self.client.force_authenticate(user=self.user_a)
+        denied = self.client.post(
+            '/api/v1/students/bulk_import/',
+            {'students': [{'first_name': 'Blocked', 'class_name': 'Class 10'}]},
+            format='json',
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        admin_user = User.objects.create_superuser(
+            username="super_import_col", email="sic@alpha.com", password="password123", role="admin"
+        )
+        self.client.force_authenticate(user=admin_user)
         res = self.client.post(
             '/api/v1/students/bulk_import/',
             {
+                'school_id': self.school_a.id,
                 'students': [
                     {
                         'first_name': 'Kavya',
@@ -259,3 +285,260 @@ class StudentMultiTenancyTests(TestCase):
         self.assertEqual(self.student_a.roll_number, '10')
         self.assertEqual(self.student_a.photo_number, 'PH-99')
         self.assertEqual(self.student_a.father_name, 'Manoj Sharma')
+
+
+class StudentHardeningTests(TestCase):
+    def setUp(self):
+        from apps.teachers.models import Teacher
+        self.client = APIClient()
+        self.school = School.objects.create(name='Hardening School', code='HRD01', status='active')
+        self.super_admin = User.objects.create_superuser(
+            username='hrd_super',
+            password='password123',
+            role='admin',
+        )
+        self.school_admin = User.objects.create_user(
+            username='hrd_admin',
+            password='password123',
+            role='school',
+            school=self.school,
+        )
+        self.teacher_user = User.objects.create_user(
+            username='hrd_teacher',
+            first_name='Hard',
+            last_name='Teacher',
+            password='password123',
+            role='teacher',
+            school=self.school,
+        )
+        self.teacher = Teacher.objects.create(
+            user=self.teacher_user,
+            school=self.school,
+            employee_id='EMP-HRD-1',
+        )
+        self.session = AcademicSession.objects.create(school=self.school, name='2025-2026', is_active=True)
+        self.cls = ClassLevel.objects.create(school=self.school, name='Class 5', order=5)
+        self.sec_a = Section.objects.create(school=self.school, class_level=self.cls, name='A', teacher=self.teacher)
+        self.sec_b = Section.objects.create(school=self.school, class_level=self.cls, name='B')
+
+    def test_bulk_import_section_scoped_roll_no_preserves_printed_and_handles_dup_history(self):
+        self.client.force_authenticate(user=self.super_admin)
+        # First import students with same roll_number in Sec A and Sec B
+        res = self.client.post(
+            '/api/v1/students/bulk_import/',
+            {
+                'school_id': self.school.id,
+                'students': [
+                    {
+                        'full_name': 'Alice One',
+                        'class_name': 'Class 5',
+                        'section_name': 'A',
+                        'roll_number': '101',
+                        'Bus Route': 'Route 1',
+                    },
+                    {
+                        'full_name': 'Bob Two',
+                        'class_name': 'Class 5',
+                        'section_name': 'B',
+                        'roll_number': '101',
+                        'Bus Route': 'Route 2',
+                    },
+                ]
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['students_created'], 2)
+
+        alice = Student.objects.get(school=self.school, current_section=self.sec_a, roll_number='101')
+        bob = Student.objects.get(school=self.school, current_section=self.sec_b, roll_number='101')
+        self.assertNotEqual(alice.id, bob.id)
+
+        # Mark Alice printed and insert duplicate StudentSessionHistory row to verify no MultipleObjectsReturned
+        from apps.students.models import StudentSessionHistory
+        alice.id_card_status = 'printed'
+        alice.save()
+        StudentSessionHistory.objects.create(
+            student=alice,
+            session=self.session,
+            class_level=self.cls,
+            section=self.sec_a,
+        )
+
+        # Re-import Alice updates extra_fields without clobbering printed status or Bob
+        re_res = self.client.post(
+            '/api/v1/students/bulk_import/',
+            {
+                'school_id': self.school.id,
+                'students': [
+                    {
+                        'full_name': 'Alice One',
+                        'class_name': 'Class 5',
+                        'section_name': 'A',
+                        'roll_number': '101',
+                        'House': 'Red',
+                    }
+                ]
+            },
+            format='json',
+        )
+        self.assertEqual(re_res.status_code, status.HTTP_200_OK)
+        alice.refresh_from_db()
+        bob.refresh_from_db()
+        self.assertEqual(alice.id_card_status, 'printed')
+        self.assertEqual(alice.extra_fields.get('Bus Route'), 'Route 1')
+        self.assertEqual(alice.extra_fields.get('House'), 'Red')
+        self.assertEqual(bob.first_name, 'Bob')
+
+    def test_teacher_cannot_set_printed_or_delivered_and_fake_photo_rejected(self):
+        stu = Student.objects.create(
+            school=self.school,
+            admission_number='ADM-T1',
+            first_name='Toby',
+            current_session=self.session,
+            current_class=self.cls,
+            current_section=self.sec_a,
+        )
+        self.client.force_authenticate(user=self.teacher_user)
+
+        # Teacher can approve
+        ok_res = self.client.patch(
+            f'/api/v1/students/{stu.id}/',
+            {'id_card_status': 'approved'},
+            format='json',
+        )
+        self.assertEqual(ok_res.status_code, status.HTTP_200_OK)
+
+        # Teacher cannot mark printed or delivered
+        for blocked in ('printed', 'delivered'):
+            bad_res = self.client.patch(
+                f'/api/v1/students/{stu.id}/',
+                {'id_card_status': blocked},
+                format='json',
+            )
+            self.assertEqual(bad_res.status_code, status.HTTP_403_FORBIDDEN)
+            stu.refresh_from_db()
+            self.assertEqual(stu.id_card_status, 'approved')
+
+        # School admin can bulk mark completed, and cannot call bulk_photo_import directly
+        self.client.force_authenticate(user=self.school_admin)
+        comp_res = self.client.post(
+            '/api/v1/students/bulk_status_update/',
+            {'student_ids': [stu.id], 'status': 'completed'},
+            format='json',
+        )
+        self.assertEqual(comp_res.status_code, status.HTTP_200_OK)
+        stu.refresh_from_db()
+        self.assertEqual(stu.id_card_status, 'completed')
+
+        stu.photo_number = '777'
+        stu.save()
+        fake_img = SimpleUploadedFile('777.png', b'not-an-image', content_type='image/png')
+        denied_photo_res = self.client.post(
+            '/api/v1/students/bulk_photo_import/',
+            {'photos': [fake_img]},
+            format='multipart',
+        )
+        self.assertEqual(denied_photo_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Super admin bulk_photo_import rejects corrupt image bytes
+        self.client.force_authenticate(user=self.super_admin)
+        fake_img_2 = SimpleUploadedFile('777.png', b'not-an-image', content_type='image/png')
+        photo_res = self.client.post(
+            '/api/v1/students/bulk_photo_import/',
+            {'school_id': self.school.id, 'photos': [fake_img_2]},
+            format='multipart',
+        )
+        self.assertEqual(photo_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(photo_res.data['updated_count'], 0)
+        self.assertEqual(photo_res.data['unmatched_count'], 1)
+        self.assertIn('not a valid raster image', photo_res.data['unmatched'][0]['reason'].lower())
+
+    def test_bulk_import_does_not_overwrite_same_name_or_roll_or_placeholder_adm(self):
+        self.client.force_authenticate(user=self.super_admin)
+        res = self.client.post(
+            '/api/v1/students/bulk_import/',
+            {
+                'school_id': self.school.id,
+                'students': [
+                    {
+                        'full_name': 'Rahul Kumar',
+                        'class_name': 'Class 9',
+                        'section_name': 'A',
+                        'roll_number': '5',
+                        'father_name': 'Suresh Kumar',
+                        'admission_number': '-',
+                    },
+                    {
+                        'full_name': 'Rahul Kumar',
+                        'class_name': 'Class 9',
+                        'section_name': 'A',
+                        'roll_number': '18',
+                        'father_name': 'Ramesh Kumar',
+                        'admission_number': 'N/A',
+                    },
+                    {
+                        'full_name': 'Ankit Verma',
+                        'class_name': 'Class 9',
+                        'section_name': 'A',
+                        'roll_number': '18',
+                        'father_name': 'Mahesh Verma',
+                        'admission_number': '',
+                    },
+                    {
+                        'full_name': 'Rahul Kumar',
+                        'class_name': 'Class 9',
+                        'section_name': 'A',
+                        'roll_number': '',
+                        'father_name': 'Dinesh Kumar',
+                        'admission_number': 'Auto-assign',
+                    },
+                    {
+                        'full_name': 'Priya Kumari',
+                        'class_name': 'Class 9',
+                        'section_name': 'A',
+                        'roll_number': '-',
+                        'admission_number': 'ADM-EXPLICIT-1',
+                    },
+                    {
+                        'full_name': 'Priya Kumari Duplicate',
+                        'class_name': 'Class 9',
+                        'section_name': 'A',
+                        'roll_number': '22',
+                        'admission_number': 'ADM-EXPLICIT-1',
+                    },
+                ]
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['students_created'], 5)
+        self.assertEqual(res.data['students_updated'], 1)
+        self.assertEqual(res.data['unique_students_affected'], 5)
+        self.assertEqual(res.data['duplicate_admission_count'], 1)
+        self.assertEqual(len(res.data['warnings']), 1)
+
+        cls9 = ClassLevel.objects.get(school=self.school, name='Class 9')
+        sec_a = Section.objects.get(school=self.school, class_level=cls9, name='A')
+        self.assertEqual(Student.objects.filter(school=self.school, current_class=cls9, current_section=sec_a).count(), 5)
+
+        # Uploading another student with same roll_number as an existing DB student must NOT overwrite
+        second_res = self.client.post(
+            '/api/v1/students/bulk_import/',
+            {
+                'school_id': self.school.id,
+                'students': [
+                    {
+                        'full_name': 'Sagar Kumar',
+                        'class_name': 'Class 9',
+                        'section_name': 'A',
+                        'roll_number': '5',
+                        'father_name': 'Vijay Kumar',
+                    }
+                ]
+            },
+            format='json',
+        )
+        self.assertEqual(second_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(second_res.data['students_created'], 1)
+        self.assertEqual(Student.objects.filter(school=self.school, current_class=cls9, current_section=sec_a).count(), 6)

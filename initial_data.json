@@ -16,7 +16,6 @@
       "phone": "7005655455",
       "school": null,
       "avatar": "",
-      "raw_password": "",
       "groups": [],
       "user_permissions": []
     }
@@ -38,7 +37,6 @@
       "phone": null,
       "school": 1,
       "avatar": "",
-      "raw_password": "school123",
       "groups": [],
       "user_permissions": []
     }
@@ -60,7 +58,6 @@
       "phone": null,
       "school": 1,
       "avatar": "",
-      "raw_password": "",
       "groups": [],
       "user_permissions": []
     }
@@ -82,7 +79,6 @@
       "phone": null,
       "school": 1,
       "avatar": "",
-      "raw_password": "",
       "groups": [],
       "user_permissions": []
     }
@@ -104,7 +100,6 @@
       "phone": null,
       "school": 2,
       "avatar": "",
-      "raw_password": "school123",
       "groups": [],
       "user_permissions": []
     }
@@ -126,7 +121,6 @@
       "phone": null,
       "school": 1,
       "avatar": "",
-      "raw_password": "",
       "groups": [],
       "user_permissions": []
     }
@@ -148,7 +142,6 @@
       "phone": null,
       "school": 1,
       "avatar": "",
-      "raw_password": "",
       "groups": [],
       "user_permissions": []
     }
@@ -170,7 +163,6 @@
       "phone": null,
       "school": 1,
       "avatar": "",
-      "raw_password": "",
       "groups": [],
       "user_permissions": []
     }

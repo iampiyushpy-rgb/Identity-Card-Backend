@@ -1,11 +1,13 @@
 from rest_framework import serializers
 from .models import AcademicSession, ClassLevel, Section
 
+
 class AcademicSessionSerializer(serializers.ModelSerializer):
     class Meta:
         model = AcademicSession
         fields = ['id', 'school', 'name', 'start_date', 'end_date', 'is_active', 'created_at']
         read_only_fields = ['id', 'school', 'created_at']
+
 
 class SectionSerializer(serializers.ModelSerializer):
     class_name = serializers.CharField(source='class_level.name', read_only=True)
@@ -26,8 +28,8 @@ class SectionSerializer(serializers.ModelSerializer):
         user = request.user if request else None
         school = user.school if user and hasattr(user, 'school') and user.school else None
 
-        class_level = attrs.get('class_level')
-        teacher = attrs.get('teacher')
+        class_level = attrs.get('class_level', getattr(self.instance, 'class_level', None))
+        teacher = attrs.get('teacher', getattr(self.instance, 'teacher', None))
 
         if school and not (user.is_superuser or user.role == 'admin'):
             if class_level and class_level.school_id != school.id:
@@ -38,6 +40,7 @@ class SectionSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"teacher": "Teacher and class must belong to the same school."})
 
         return attrs
+
 
 class ClassLevelSerializer(serializers.ModelSerializer):
     sections = SectionSerializer(many=True, read_only=True)
