@@ -20,6 +20,11 @@ class SchoolSerializer(serializers.ModelSerializer):
     affiliation_number = serializers.CharField(required=False, allow_blank=True, allow_null=True, default='')
     total_students = serializers.SerializerMethodField()
     total_teachers = serializers.SerializerMethodField()
+    approved_students_count = serializers.SerializerMethodField()
+    pending_students_count = serializers.SerializerMethodField()
+    approved_teachers_count = serializers.SerializerMethodField()
+    pending_teachers_count = serializers.SerializerMethodField()
+    all_students_approved = serializers.SerializerMethodField()
     student_card_total = serializers.SerializerMethodField()
     teacher_card_total = serializers.SerializerMethodField()
     total_card_amount = serializers.SerializerMethodField()
@@ -44,6 +49,9 @@ class SchoolSerializer(serializers.ModelSerializer):
             'principal_name', 'logo', 'clear_logo', 'status', 'subscription_plan',
             'card_price', 'teacher_card_price',
             'total_students', 'total_teachers',
+            'approved_students_count', 'pending_students_count',
+            'approved_teachers_count', 'pending_teachers_count',
+            'all_students_approved',
             'student_card_total', 'teacher_card_total', 'total_card_amount',
             'total_paid', 'advance_paid', 'regular_paid', 'balance_due', 'advance_credit',
             'admin_user', 'current_admin_password',
@@ -121,8 +129,23 @@ class SchoolSerializer(serializers.ModelSerializer):
         if cached is not None:
             return cached
 
-        student_count = obj.students.count() if hasattr(obj, 'students') else 0
-        teacher_count = obj.teachers.count() if hasattr(obj, 'teachers') else 0
+        students_qs = list(obj.students.all()) if hasattr(obj, 'students') else []
+        student_count = len(students_qs)
+        approved_students_count = sum(
+            1
+            for s in students_qs
+            if (getattr(s, 'id_card_status', '') or '').lower() in ('approved', 'printed', 'delivered', 'completed')
+        )
+        pending_students_count = max(0, student_count - approved_students_count)
+        all_students_approved = student_count > 0 and pending_students_count == 0
+        teachers_qs = list(obj.teachers.all()) if hasattr(obj, 'teachers') else []
+        teacher_count = len(teachers_qs)
+        approved_teachers_count = sum(
+            1
+            for t in teachers_qs
+            if (getattr(t, 'id_card_status', '') or '').lower() in ('approved', 'printed', 'delivered', 'completed')
+        )
+        pending_teachers_count = max(0, teacher_count - approved_teachers_count)
         stu_price = Decimal(obj.card_price or 0)
         tch_price = Decimal(obj.teacher_card_price or 0)
 
@@ -149,6 +172,11 @@ class SchoolSerializer(serializers.ModelSerializer):
         summary = {
             'total_students': student_count,
             'total_teachers': teacher_count,
+            'approved_students_count': approved_students_count,
+            'pending_students_count': pending_students_count,
+            'approved_teachers_count': approved_teachers_count,
+            'pending_teachers_count': pending_teachers_count,
+            'all_students_approved': all_students_approved,
             'student_card_total': float(student_total),
             'teacher_card_total': float(teacher_total),
             'total_card_amount': float(gross_total),
@@ -166,6 +194,21 @@ class SchoolSerializer(serializers.ModelSerializer):
 
     def get_total_teachers(self, obj):
         return self._get_billing_summary(obj)['total_teachers']
+
+    def get_approved_students_count(self, obj):
+        return self._get_billing_summary(obj)['approved_students_count']
+
+    def get_pending_students_count(self, obj):
+        return self._get_billing_summary(obj)['pending_students_count']
+
+    def get_approved_teachers_count(self, obj):
+        return self._get_billing_summary(obj)['approved_teachers_count']
+
+    def get_pending_teachers_count(self, obj):
+        return self._get_billing_summary(obj)['pending_teachers_count']
+
+    def get_all_students_approved(self, obj):
+        return self._get_billing_summary(obj)['all_students_approved']
 
     def get_student_card_total(self, obj):
         return self._get_billing_summary(obj)['student_card_total']

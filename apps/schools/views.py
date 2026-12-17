@@ -196,12 +196,16 @@ class SchoolViewSet(viewsets.ModelViewSet):
         total_teachers = Teacher.objects.count()
         total_revenue = Payment.objects.filter(status='completed').aggregate(total=Sum('amount'))['total'] or 0
 
-        recent_schools = School.objects.prefetch_related('users', 'students', 'teachers', 'payments').order_by('-created_at')[:5]
+        all_schools = School.objects.prefetch_related('users', 'students', 'teachers', 'payments').order_by('-updated_at', '-created_at')
+        serialized_schools = SchoolSerializer(all_schools, many=True, context={'request': request}).data
+        approved_schools = [s for s in serialized_schools if s.get('all_students_approved')]
+        recent_schools = serialized_schools[:5]
         return Response({
             "total_schools": total_schools,
             "active_schools": active_schools,
             "total_students": total_students,
             "total_teachers": total_teachers,
             "total_revenue": float(total_revenue),
-            "recent_schools": SchoolSerializer(recent_schools, many=True).data
+            "approved_schools": approved_schools,
+            "recent_schools": recent_schools,
         })

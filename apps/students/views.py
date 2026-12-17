@@ -293,38 +293,42 @@ class StudentViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             for idx, raw_item in enumerate(students_data):
                 item = normalize_item_dict(raw_item)
-                raw_class_name = str(item.get('class_name') or item.get('class') or item.get('grade') or 'Class 1').strip()
-                if not raw_class_name:
-                    raw_class_name = 'Class 1'
+                raw_class_name = clean_text(
+                    item.get('class_name') or item.get('class') or item.get('grade'),
+                    empty_tokens=placeholder_tokens | {'unassigned', 'unassigned class'},
+                )
 
-                class_key = raw_class_name.lower()
-                class_obj = existing_classes.get(class_key)
-                if not class_obj:
-                    order = parse_class_order(raw_class_name)
-                    class_obj = ClassLevel.objects.create(
-                        school=school,
-                        name=raw_class_name,
-                        order=order
-                    )
-                    existing_classes[class_key] = class_obj
-                    classes_created_count += 1
+                class_obj = None
+                section_obj = None
+                if raw_class_name:
+                    class_key = raw_class_name.lower()
+                    class_obj = existing_classes.get(class_key)
+                    if not class_obj:
+                        order = parse_class_order(raw_class_name)
+                        class_obj = ClassLevel.objects.create(
+                            school=school,
+                            name=raw_class_name,
+                            order=order
+                        )
+                        existing_classes[class_key] = class_obj
+                        classes_created_count += 1
 
-                classes_affected.add(class_obj.name)
+                    classes_affected.add(class_obj.name)
 
-                raw_section_name = str(item.get('section_name') or item.get('section') or item.get('sec') or 'A').strip().upper()
-                if not raw_section_name:
-                    raw_section_name = 'A'
+                    raw_section_name = clean_text(
+                        item.get('section_name') or item.get('section') or item.get('sec')
+                    ).upper() or 'A'
 
-                section_key = (class_obj.id, raw_section_name.lower())
-                section_obj = existing_sections.get(section_key)
-                if not section_obj:
-                    section_obj = Section.objects.create(
-                        school=school,
-                        class_level=class_obj,
-                        name=raw_section_name
-                    )
-                    existing_sections[section_key] = section_obj
-                    sections_created_count += 1
+                    section_key = (class_obj.id, raw_section_name.lower())
+                    section_obj = existing_sections.get(section_key)
+                    if not section_obj:
+                        section_obj = Section.objects.create(
+                            school=school,
+                            class_level=class_obj,
+                            name=raw_section_name
+                        )
+                        existing_sections[section_key] = section_obj
+                        sections_created_count += 1
 
                 first_name = clean_text(item.get('first_name'))[:100]
                 last_name = clean_text(item.get('last_name'))[:100]
@@ -418,13 +422,37 @@ class StudentViewSet(viewsets.ModelViewSet):
                         )
                         if len(name_candidates) == 1 and identity_compatible(name_candidates[0], roll_no, father_name, dob):
                             existing_student = name_candidates[0]
+                    # Cross-class match when a student's class changed or became unassigned (e.g. photo_number or father_name)
+                    if not existing_student and photo_number:
+                        photo_candidates = list(
+                            Student.objects.filter(
+                                school=school,
+                                photo_number__iexact=photo_number,
+                            ).exclude(id__in=processed_student_ids)[:5]
+                        )
+                        for cand in photo_candidates:
+                            if names_match(cand, first_name, last_name) and identity_compatible(cand, roll_no, father_name, dob):
+                                existing_student = cand
+                                break
+                    if not existing_student and first_name and father_name:
+                        cross_candidates = list(
+                            Student.objects.filter(
+                                school=school,
+                                first_name__iexact=first_name,
+                                last_name__iexact=last_name,
+                                father_name__iexact=father_name,
+                            ).exclude(id__in=processed_student_ids)[:2]
+                        )
+                        if len(cross_candidates) == 1 and identity_compatible(cross_candidates[0], roll_no, father_name, dob):
+                            existing_student = cross_candidates[0]
 
                 if existing_student:
                     adm_no = existing_student.admission_number
                 elif not adm_no:
                     safe_code = re.sub(r'[^A-Za-z0-9_-]', '', (school.code or 'SCH'))[:12] or 'SCH'
                     adm_prefix = f"ADM-{safe_code}-{active_session.name[:4]}"
-                    adm_no = f"{adm_prefix}-{class_obj.id:02d}-{idx + 1:04d}"[:50]
+                    class_tag = f"{class_obj.id:02d}" if class_obj else "00"
+                    adm_no = f"{adm_prefix}-{class_tag}-{idx + 1:04d}"[:50]
                     while Student.objects.filter(school=school, admission_number=adm_no).exists():
                         adm_no = f"{adm_prefix}-{uuid.uuid4().hex[:6].upper()}"[:50]
 
@@ -467,24 +495,25 @@ class StudentViewSet(viewsets.ModelViewSet):
                     }
                 )
 
-                history_entry = (
-                    StudentSessionHistory.objects.filter(student=student_obj, session=active_session)
-                    .order_by('-created_at')
-                    .first()
-                )
-                if history_entry:
-                    history_entry.class_level = class_obj
-                    history_entry.section = section_obj
-                    history_entry.roll_number = roll_no
-                    history_entry.save(update_fields=['class_level', 'section', 'roll_number'])
-                else:
-                    StudentSessionHistory.objects.create(
-                        student=student_obj,
-                        session=active_session,
-                        class_level=class_obj,
-                        section=section_obj,
-                        roll_number=roll_no,
+                if class_obj is not None:
+                    history_entry = (
+                        StudentSessionHistory.objects.filter(student=student_obj, session=active_session)
+                        .order_by('-created_at')
+                        .first()
                     )
+                    if history_entry:
+                        history_entry.class_level = class_obj
+                        history_entry.section = section_obj
+                        history_entry.roll_number = roll_no
+                        history_entry.save(update_fields=['class_level', 'section', 'roll_number'])
+                    else:
+                        StudentSessionHistory.objects.create(
+                            student=student_obj,
+                            session=active_session,
+                            class_level=class_obj,
+                            section=section_obj,
+                            roll_number=roll_no,
+                        )
 
                 if created:
                     students_imported_count += 1

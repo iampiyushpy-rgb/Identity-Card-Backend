@@ -217,7 +217,31 @@ class StudentSerializer(serializers.ModelSerializer):
         elif validated_data.get('photo') and instance.photo:
             instance.photo.delete(save=False)
 
-        return super().update(instance, validated_data)
+        student = super().update(instance, validated_data)
+        student.refresh_from_db()
+
+        if student.current_session and student.current_class:
+            history_entry = (
+                StudentSessionHistory.objects.filter(
+                    student=student, session=student.current_session
+                )
+                .order_by('-created_at')
+                .first()
+            )
+            if history_entry:
+                history_entry.class_level = student.current_class
+                history_entry.section = student.current_section
+                history_entry.roll_number = student.roll_number
+                history_entry.save(update_fields=['class_level', 'section', 'roll_number'])
+            else:
+                StudentSessionHistory.objects.create(
+                    student=student,
+                    session=student.current_session,
+                    class_level=student.current_class,
+                    section=student.current_section,
+                    roll_number=student.roll_number,
+                )
+        return student
 
 
 class SessionChangeSerializer(serializers.Serializer):
