@@ -5,6 +5,7 @@ import datetime
 from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
 from django.db import transaction
+from django.db.models import Q, Count
 from django.shortcuts import get_object_or_404
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
@@ -54,14 +55,105 @@ class TeacherViewSet(viewsets.ModelViewSet):
         base_qs = Teacher.objects.select_related('user', 'school').prefetch_related('assigned_sections__class_level')
         if user.is_superuser or user.role == 'admin':
             school_id = self.request.query_params.get('school_id')
-            if school_id:
-                return base_qs.filter(school_id=school_id)
-            return base_qs.all()
+            qs = base_qs.filter(school_id=school_id) if school_id else base_qs.all()
         elif user.role == 'school' and user.school:
-            return base_qs.filter(school=user.school)
+            qs = base_qs.filter(school=user.school)
         elif user.role == 'teacher' and hasattr(user, 'teacher_profile'):
-            return base_qs.filter(id=user.teacher_profile.id)
-        return Teacher.objects.none()
+            qs = base_qs.filter(id=user.teacher_profile.id)
+        else:
+            return Teacher.objects.none()
+
+        designation = (self.request.query_params.get('designation') or '').strip()
+        if designation:
+            if designation.lower() == 'teacher':
+                qs = qs.filter(Q(designation__iexact='Teacher') | Q(designation__isnull=True) | Q(designation=''))
+            else:
+                qs = qs.filter(designation__iexact=designation)
+
+        card_status = (self.request.query_params.get('id_card_status') or '').strip().lower()
+        if card_status:
+            if card_status == 'all_approved':
+                qs = qs.filter(id_card_status__in=['approved', 'printed', 'delivered', 'completed'])
+            elif card_status == 'all_printed':
+                qs = qs.filter(id_card_status__in=['printed', 'delivered', 'completed'])
+            else:
+                qs = qs.filter(id_card_status=card_status)
+
+        is_active = (self.request.query_params.get('is_active') or '').strip().lower()
+        if is_active in {'active', 'true', '1'}:
+            qs = qs.filter(user__is_active=True)
+        elif is_active in {'inactive', 'false', '0'}:
+            qs = qs.filter(user__is_active=False)
+
+        search = (self.request.query_params.get('search') or '').strip()
+        if search:
+            for token in search.split():
+                qs = qs.filter(
+                    Q(user__first_name__icontains=token) |
+                    Q(user__last_name__icontains=token) |
+                    Q(user__username__icontains=token) |
+                    Q(employee_id__icontains=token) |
+                    Q(designation__icontains=token) |
+                    Q(qualification__icontains=token) |
+                    Q(phone__icontains=token)
+                )
+
+        return qs.order_by('user__first_name', 'employee_id', 'id')
+
+    @action(detail=False, methods=['get'], permission_classes=[IsSchoolOrTeacher])
+    def summary(self, request):
+        """Aggregate teacher counts by card status and designation for paginated views."""
+        user = request.user
+        base_qs = Teacher.objects.all()
+        if user.is_superuser or user.role == 'admin':
+            school_id = request.query_params.get('school_id')
+            if school_id:
+                base_qs = base_qs.filter(school_id=school_id)
+        elif user.role == 'school' and user.school:
+            base_qs = base_qs.filter(school=user.school)
+        elif user.role == 'teacher' and hasattr(user, 'teacher_profile'):
+            base_qs = base_qs.filter(id=user.teacher_profile.id)
+        else:
+            base_qs = Teacher.objects.none()
+
+        approved_statuses = {'approved', 'printed', 'delivered', 'completed'}
+        printed_statuses = {'printed', 'delivered', 'completed'}
+
+        agg_rows = base_qs.values('designation', 'id_card_status').annotate(cnt=Count('id'))
+        total = 0
+        approved = 0
+        printed = 0
+        desig_map = {}
+
+        for row in agg_rows:
+            cnt = int(row['cnt'] or 0)
+            desig = (row['designation'] or 'Teacher').strip() or 'Teacher'
+            st = (row['id_card_status'] or 'pending').lower()
+            is_app = st in approved_statuses
+            is_prt = st in printed_statuses
+
+            total += cnt
+            if is_app:
+                approved += cnt
+            if is_prt:
+                printed += cnt
+
+            if desig not in desig_map:
+                desig_map[desig] = {'name': desig, 'total': 0, 'approved': 0, 'pending': 0}
+            desig_map[desig]['total'] += cnt
+            if is_app:
+                desig_map[desig]['approved'] += cnt
+            else:
+                desig_map[desig]['pending'] += cnt
+
+        designations = sorted(desig_map.values(), key=lambda d: (-d['total'], d['name']))
+        return Response({
+            'total': total,
+            'approved': approved,
+            'printed': printed,
+            'pending': total - approved,
+            'designations': designations,
+        })
 
     @transaction.atomic
     def perform_destroy(self, instance):

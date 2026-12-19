@@ -8,7 +8,7 @@ from django.db import transaction
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from django.db.models import Q
+from django.db.models import Q, Count
 from django.shortcuts import get_object_or_404
 from .models import Student, StudentSessionHistory
 from .serializers import StudentSerializer, SessionChangeSerializer
@@ -24,7 +24,7 @@ from core.utils import (
 
 
 class OptionalStudentPagination(OptionalResultsSetPagination):
-    page_size = 50
+    page_size = 20
     max_page_size = 5000
 
 
@@ -62,8 +62,18 @@ class StudentViewSet(viewsets.ModelViewSet):
             return Student.objects.none()
 
         class_id = self.request.query_params.get('class_id')
-        if class_id:
-            qs = qs.filter(current_class_id=class_id)
+        if class_id and class_id != '__all__':
+            if class_id == '__unassigned__':
+                qs = qs.filter(current_class__isnull=True)
+            elif str(class_id).startswith('class_'):
+                target_name = str(class_id)[6:].strip()
+                qs = qs.filter(current_class__name__iexact=target_name)
+            else:
+                cls_obj = ClassLevel.objects.filter(id=class_id).first()
+                if cls_obj:
+                    qs = qs.filter(Q(current_class_id=class_id) | Q(current_class__name__iexact=cls_obj.name))
+                else:
+                    qs = qs.filter(current_class_id=class_id)
 
         section_id = self.request.query_params.get('section_id')
         if section_id:
@@ -73,22 +83,139 @@ class StudentViewSet(viewsets.ModelViewSet):
         if session_id:
             qs = qs.filter(current_session_id=session_id)
 
-        card_status = self.request.query_params.get('id_card_status')
+        card_status = (self.request.query_params.get('id_card_status') or '').strip().lower()
         if card_status:
-            qs = qs.filter(id_card_status=card_status)
+            if card_status == 'all_approved':
+                qs = qs.filter(id_card_status__in=['approved', 'printed', 'delivered', 'completed'])
+            elif card_status == 'all_printed':
+                qs = qs.filter(id_card_status__in=['printed', 'delivered', 'completed'])
+            else:
+                qs = qs.filter(id_card_status=card_status)
 
-        search = self.request.query_params.get('search')
+        search = (self.request.query_params.get('search') or '').strip()
         if search:
-            qs = qs.filter(
-                Q(first_name__icontains=search) |
-                Q(last_name__icontains=search) |
-                Q(admission_number__icontains=search) |
-                Q(roll_number__icontains=search) |
-                Q(photo_number__icontains=search) |
-                Q(father_name__icontains=search)
-            )
+            for token in search.split():
+                qs = qs.filter(
+                    Q(first_name__icontains=token) |
+                    Q(last_name__icontains=token) |
+                    Q(admission_number__icontains=token) |
+                    Q(roll_number__icontains=token) |
+                    Q(photo_number__icontains=token) |
+                    Q(father_name__icontains=token)
+                )
 
-        return qs
+        return qs.order_by('id')
+
+    @action(detail=False, methods=['get'])
+    def summary(self, request):
+        """Aggregate student counts by card status and class level for fast paginated views."""
+        user = request.user
+        base_qs = Student.objects.all()
+        target_school_id = None
+
+        if user.is_superuser or user.role == 'admin':
+            school_id = request.query_params.get('school_id')
+            if school_id:
+                target_school_id = school_id
+                base_qs = base_qs.filter(school_id=school_id)
+        elif user.role == 'school' and user.school:
+            target_school_id = user.school_id
+            base_qs = base_qs.filter(school=user.school)
+        elif user.role == 'teacher' and user.school:
+            target_school_id = user.school_id
+            if hasattr(user, 'teacher_profile'):
+                assigned_sections = user.teacher_profile.assigned_sections.all()
+                assigned_section_ids = list(assigned_sections.values_list('id', flat=True))
+                assigned_class_ids = list(assigned_sections.values_list('class_level_id', flat=True))
+                base_qs = base_qs.filter(school=user.school).filter(
+                    Q(current_section_id__in=assigned_section_ids) |
+                    Q(current_section__isnull=True, current_class_id__in=assigned_class_ids)
+                )
+            else:
+                base_qs = Student.objects.none()
+        elif user.school:
+            target_school_id = user.school_id
+            base_qs = base_qs.filter(school=user.school)
+        else:
+            base_qs = Student.objects.none()
+
+        approved_statuses = {'approved', 'printed', 'delivered', 'completed'}
+        printed_statuses = {'printed', 'delivered', 'completed'}
+
+        agg_rows = base_qs.values(
+            'current_class_id',
+            'current_class__name',
+            'current_class__order',
+            'id_card_status',
+        ).annotate(cnt=Count('id'))
+
+        total = 0
+        approved = 0
+        printed = 0
+        unassigned = {'id': '__unassigned__', 'name': 'Unassigned Class', 'order': 99999, 'total': 0, 'approved': 0, 'pending': 0}
+
+        class_map = {}
+        if target_school_id:
+            for cls in ClassLevel.objects.filter(school_id=target_school_id).order_by('order', 'id'):
+                class_map[str(cls.id)] = {
+                    'id': cls.id,
+                    'name': cls.name,
+                    'order': cls.order,
+                    'total': 0,
+                    'approved': 0,
+                    'pending': 0,
+                }
+
+        for row in agg_rows:
+            cnt = int(row['cnt'] or 0)
+            st = (row['id_card_status'] or 'pending').lower()
+            is_app = st in approved_statuses
+            is_prt = st in printed_statuses
+
+            total += cnt
+            if is_app:
+                approved += cnt
+            if is_prt:
+                printed += cnt
+
+            cid = row['current_class_id']
+            cname = (row['current_class__name'] or '').strip()
+            if cid is None and not cname:
+                unassigned['total'] += cnt
+                if is_app:
+                    unassigned['approved'] += cnt
+                else:
+                    unassigned['pending'] += cnt
+            else:
+                key = str(cid) if cid is not None else f'class_{cname}'
+                if key not in class_map:
+                    class_map[key] = {
+                        'id': cid if cid is not None else key,
+                        'name': cname or f'Class {cid}',
+                        'order': row['current_class__order'] if row['current_class__order'] is not None else 999,
+                        'total': 0,
+                        'approved': 0,
+                        'pending': 0,
+                    }
+                class_map[key]['total'] += cnt
+                if is_app:
+                    class_map[key]['approved'] += cnt
+                else:
+                    class_map[key]['pending'] += cnt
+
+        classes_list = sorted(
+            class_map.values(),
+            key=lambda c: (c['order'] if c['order'] is not None else 999, -c['total']),
+        )
+
+        return Response({
+            'total': total,
+            'approved': approved,
+            'printed': printed,
+            'pending': total - approved,
+            'classes': classes_list,
+            'unassigned': unassigned,
+        })
 
     def create(self, request, *args, **kwargs):
         if request.user.role == 'school' and not request.user.is_superuser:
